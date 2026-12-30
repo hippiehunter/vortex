@@ -11,15 +11,10 @@
 //! [`BitPackedArray`]: crate::BitPackedArray
 //! [`BitBuffer`]: vortex_buffer::BitBuffer
 
-use fastlanes::BitPacking;
-use fastlanes::BitPackingCompare;
-use fastlanes::FastLanesComparable;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::NativePType;
-use vortex_array::dtype::Nullability;
-use vortex_array::dtype::PhysicalPType;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar_fn::fns::binary::CompareKernel;
 use vortex_array::scalar_fn::fns::operators::CompareOperator;
@@ -28,7 +23,6 @@ use vortex_error::VortexResult;
 
 use crate::BitPacked;
 use crate::bitpacking::compute::compare_fused::stream_compare_fused;
-use crate::unpack_iter::BitPacked as BitPackedIter;
 
 impl CompareKernel for BitPacked {
     fn compare(
@@ -57,48 +51,41 @@ impl CompareKernel for BitPacked {
             let rhs: T = constant_prim
                 .typed_value::<T>()
                 .vortex_expect("compare adaptor strips null constants");
-            compare_constant_typed::<T>(lhs, rhs, operator, nullability, ctx)?
+            // Each distinct predicate specializes the unpack loop at every packed width.
+            // Normalize once per array; complement whole masks, not individual lanes.
+            match operator {
+                CompareOperator::Eq | CompareOperator::NotEq => stream_compare_fused::<T, _>(
+                    lhs,
+                    rhs,
+                    nullability,
+                    |a, b| a.is_eq(b),
+                    operator == CompareOperator::NotEq,
+                    ctx,
+                )?,
+                CompareOperator::Lt
+                | CompareOperator::Gte
+                | CompareOperator::Lte
+                | CompareOperator::Gt => {
+                    let (threshold, invert) = match operator {
+                        // x <= MAX is always true, i.e. !(x < MIN).
+                        CompareOperator::Lte | CompareOperator::Gt => match rhs.checked_add(1) {
+                            Some(next) => (next, operator == CompareOperator::Gt),
+                            None => (T::MIN, operator == CompareOperator::Lte),
+                        },
+                        _ => (rhs, operator == CompareOperator::Gte),
+                    };
+                    stream_compare_fused::<T, _>(
+                        lhs,
+                        threshold,
+                        nullability,
+                        |a, b| a.is_lt(b),
+                        invert,
+                        ctx,
+                    )?
+                }
+            }
         });
         Ok(Some(result))
-    }
-}
-
-/// Compare every value against the constant via the fused FastLanes `unpack_cmp` kernel.
-///
-/// `NativePType::is_eq` / `is_lt` etc. provide total comparison (matching the primitive between
-/// kernel's dispatch shape). `NotEq` has no direct method, so use `!is_eq`.
-fn compare_constant_typed<T>(
-    lhs: ArrayView<'_, BitPacked>,
-    rhs: T,
-    operator: CompareOperator,
-    nullability: Nullability,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef>
-where
-    T: NativePType
-        + BitPackedIter
-        + FastLanesComparable<Bitpacked = <T as PhysicalPType>::Physical>,
-    <T as PhysicalPType>::Physical: BitPacking + NativePType + BitPackingCompare,
-{
-    match operator {
-        CompareOperator::Eq => {
-            stream_compare_fused::<T, _>(lhs, rhs, nullability, |a, b| a.is_eq(b), ctx)
-        }
-        CompareOperator::NotEq => {
-            stream_compare_fused::<T, _>(lhs, rhs, nullability, |a, b| !a.is_eq(b), ctx)
-        }
-        CompareOperator::Lt => {
-            stream_compare_fused::<T, _>(lhs, rhs, nullability, |a, b| a.is_lt(b), ctx)
-        }
-        CompareOperator::Lte => {
-            stream_compare_fused::<T, _>(lhs, rhs, nullability, |a, b| a.is_le(b), ctx)
-        }
-        CompareOperator::Gt => {
-            stream_compare_fused::<T, _>(lhs, rhs, nullability, |a, b| a.is_gt(b), ctx)
-        }
-        CompareOperator::Gte => {
-            stream_compare_fused::<T, _>(lhs, rhs, nullability, |a, b| a.is_ge(b), ctx)
-        }
     }
 }
 
@@ -168,9 +155,12 @@ mod tests {
                     let values: Vec<$T> = (0..2048u128).map(|i| (i % cap) as $T).collect();
                     let prim = PrimitiveArray::from_iter(values);
                     let packed = BitPackedData::encode(&prim.clone().into_array(), bw, &mut ctx)?;
-                    let rhs_val = (cap.min(2048) / 2) as $T;
-                    let rhs = ConstantArray::new(rhs_val, prim.len()).into_array();
-                    for op in [CompareOperator::Eq, CompareOperator::Lt, CompareOperator::Gte] {
+                    for (rhs_val, op) in itertools::iproduct!(
+                        [<$T>::MIN, (cap.min(2048) / 2) as $T, <$T>::MAX],
+                        [CompareOperator::Eq, CompareOperator::NotEq, CompareOperator::Lt,
+                         CompareOperator::Lte, CompareOperator::Gt, CompareOperator::Gte]
+                    ) {
+                        let rhs = ConstantArray::new(rhs_val, prim.len()).into_array();
                         let got = <BitPacked as CompareKernel>::compare(
                             packed.as_view(), &rhs, op, &mut ctx,
                         )?
@@ -270,8 +260,10 @@ mod tests {
 
     /// Sliced *and* patched: combine a non-zero offset with out-of-range values that land in
     /// `Patches`, exercising the `offset + (global - p_off)` patch-position math.
-    #[test]
-    fn sliced_with_patches_matches_primitive() -> VortexResult<()> {
+    #[rstest]
+    #[case(CompareOperator::Eq)]
+    #[case(CompareOperator::Gt)]
+    fn sliced_with_patches_matches_primitive(#[case] op: CompareOperator) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let values: Vec<i32> = (0..4096)
             .map(|i| if i % 91 == 0 { 100_000 + i } else { i % 100 })
@@ -287,37 +279,36 @@ mod tests {
         let sliced = <BitPacked as SliceKernel>::slice(packed.as_view(), start..end, &mut ctx)?
             .expect("slice kernel produces a sliced bitpacked array");
         let rhs = ConstantArray::new(50i32, end - start).into_array();
-        let got = <BitPacked as CompareKernel>::compare(
-            sliced.as_::<BitPacked>(),
-            &rhs,
-            CompareOperator::Eq,
-            &mut ctx,
-        )?
-        .expect("fused compare kernel must engage for sliced arrays with patches")
-        .execute::<BoolArray>(&mut ctx)?;
+        let got =
+            <BitPacked as CompareKernel>::compare(sliced.as_::<BitPacked>(), &rhs, op, &mut ctx)?
+                .expect("fused compare kernel must engage for sliced arrays with patches")
+                .execute::<BoolArray>(&mut ctx)?;
         let want = prim
             .into_array()
             .slice(start..end)?
-            .binary(rhs, Operator::Eq)?
+            .binary(rhs, Operator::from(op))?
             .execute::<BoolArray>(&mut ctx)?;
         assert_arrays_eq!(got, want, &mut ctx);
         Ok(())
     }
 
     /// Nullable input — the result must carry the array's validity.
-    #[test]
-    fn nullable_propagates_validity() -> VortexResult<()> {
+    #[rstest]
+    #[case(3, Operator::Eq)]
+    #[case(3, Operator::NotEq)]
+    #[case(0, Operator::Gte)]
+    fn nullable_propagates_validity(#[case] width: u8, #[case] op: Operator) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let prim = PrimitiveArray::from_option_iter([Some(1u32), None, Some(3), Some(4), None]);
-        let packed = BitPackedData::encode(&prim.clone().into_array(), 3, &mut ctx)?;
+        let prim = PrimitiveArray::from_option_iter([Some(0u32), None, Some(3), Some(4), None]);
+        let packed = BitPackedData::encode(&prim.clone().into_array(), width, &mut ctx)?;
         let rhs = ConstantArray::new(3u32, packed.len()).into_array();
         let actual = packed
             .into_array()
-            .binary(rhs.clone(), Operator::Eq)?
+            .binary(rhs.clone(), op)?
             .execute::<BoolArray>(&mut ctx)?;
         let expected = prim
             .into_array()
-            .binary(rhs, Operator::Eq)?
+            .binary(rhs, op)?
             .execute::<BoolArray>(&mut ctx)?;
         assert_arrays_eq!(actual, expected, &mut ctx);
         Ok(())

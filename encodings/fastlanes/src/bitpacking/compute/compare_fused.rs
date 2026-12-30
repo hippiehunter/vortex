@@ -60,8 +60,7 @@ const WORDS_PER_CHUNK: usize = CHUNK_SIZE / U64_BITS;
 /// Compare the unpacked values of a [`BitPackedArray`] against `rhs` using the fused FastLanes
 /// `unpack_cmp` kernel, producing a [`BoolArray`].
 ///
-/// `cmp(value, rhs)` defines the predicate; it must be the total-order comparison matching the
-/// requested operator (e.g. `|a, b| a.is_lt(b)`).
+/// `cmp(value, rhs) ^ invert` defines the predicate, including for patches and empty payloads.
 ///
 /// [`BitPackedArray`]: crate::BitPackedArray
 pub(super) fn stream_compare_fused<T, F>(
@@ -69,6 +68,7 @@ pub(super) fn stream_compare_fused<T, F>(
     rhs: T,
     nullability: Nullability,
     cmp: F,
+    invert: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef>
 where
@@ -85,7 +85,7 @@ where
     // A degenerate width has no packed payload for the fused kernel to consume; defer to the scalar
     // streaming predicate, which handles every layout (including the empty array).
     if len == 0 || bit_width == 0 {
-        return stream_predicate::<T, _>(array, nullability, move |v| cmp(v, rhs), ctx);
+        return stream_predicate::<T, _>(array, nullability, move |v| cmp(v, rhs) ^ invert, ctx);
     }
 
     // Over-allocate to whole 1024-bit blocks in padded coordinates so every block - including the
@@ -127,6 +127,9 @@ where
             untranspose_bits::<<T as PhysicalPType>::Physical>(&transposed, out);
             #[cfg(target_endian = "big")]
             out.iter_mut().for_each(|w| *w = w.swap_bytes());
+            if invert {
+                out.iter_mut().for_each(|w| *w = !*w);
+            }
         });
     }
 
@@ -146,7 +149,7 @@ where
             for (&global, &value) in indices.iter().zip(values) {
                 let global: usize = global.as_();
                 let idx = global - p_off;
-                bits.set_to(idx, cmp(value, rhs))
+                bits.set_to(idx, cmp(value, rhs) ^ invert)
             }
         });
     }
